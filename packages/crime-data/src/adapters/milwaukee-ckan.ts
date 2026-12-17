@@ -128,6 +128,14 @@ interface RawRow {
   Address_Longitude?: string;      // WGS84, as text
   Address_Latitude?: string;
   Weapon_Used_All?: string;
+  // 2026 rename: MPD republished WIBR with *List column names. Offense_All →
+  // OffenseList, Location_All → LocationList, Weapon_Used_All → WeaponUsedList
+  // (OffenseDescriptionList ships null). Reading only the old names classified
+  // every row as "OTHER OFFENSE", zeroed violent + property counts and graded
+  // the whole city N/A. Both spellings are read so a revert can't break it again.
+  OffenseList?: string;
+  LocationList?: string;
+  WeaponUsedList?: string;
 }
 
 // Milwaukee ZIPs → representative neighborhood name. v110: this is now only a
@@ -307,6 +315,10 @@ async function fetchAndParse(): Promise<Cache> {
   for (const r of rawRows) {
     const occurred = parseDateMaybe(r.Incident_Date);
     if (!occurred) continue;
+    // The feed carries keying typos dated in the FUTURE (e.g. a 2026 case filed
+    // as 2027-06-16). Date-desc sorting puts them first, and they would set the
+    // city's "data as of" to a date that hasn't happened yet. Drop them.
+    if (+occurred > Date.now() + 86_400_000) continue;
 
     // v110 semantics preserved: resolve each incident to its ACTUAL DCD
     // neighborhood (190 of them) by point-in-polygon — the new schema ships
@@ -324,7 +336,7 @@ async function fetchAndParse(): Promise<Cache> {
     if (!nbh) { unplaced++; continue; }
     placedByPoint++;
 
-    const { category, description } = classifyOffenses(r.Offense_All);
+    const { category, description } = classifyOffenses(r.OffenseList ?? r.Offense_All);
     rows.push({
       id: `mke-${r.Incident_Number ?? r.Case_Number ?? `${rows.length}`}`,
       area: nbh,
@@ -332,7 +344,7 @@ async function fetchAndParse(): Promise<Cache> {
       nibrsCategory: category,
       ibrOffenseDescription: description,
       beat: r.Police_District ? `District ${r.Police_District}` : null,
-      blockLabel: r.Location_All ?? undefined,
+      blockLabel: r.LocationList ?? r.Location_All ?? undefined,
     });
     nbhCounts.set(nbh, (nbhCounts.get(nbh) ?? 0) + 1);
   }

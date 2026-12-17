@@ -256,6 +256,7 @@ final class PremiumManager: ObservableObject {
 
 struct PaywallView: View {
     @EnvironmentObject private var premium: PremiumManager
+    @Environment(\.dismiss) private var dismiss
     @State private var isPurchasing = false
     @State private var errorMessage: String?
 
@@ -475,6 +476,23 @@ struct PaywallView: View {
                     .padding(.bottom, 40)
                 }
             }
+        }
+        // A visible way out (HIG: paywalls must be easy to dismiss). On iPad the
+        // form sheet's swipe-down is not obvious, which reads as a trap.
+        .overlay(alignment: .topTrailing) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 28))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .accessibilityLabel("Close")
+        }
+        .onChange(of: premium.isPremium) { _, active in
+            if active { dismiss() }
         }
     }
 

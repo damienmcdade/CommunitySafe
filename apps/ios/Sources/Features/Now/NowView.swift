@@ -6,8 +6,10 @@ import SwiftUI
 struct NowView: View {
     @EnvironmentObject private var state: AppState
     @EnvironmentObject private var location: LocationManager
+    @EnvironmentObject private var premium: PremiumManager
     @State private var showingScopePicker = false
     @State private var showingSettings = false
+    @State private var showingPaywall = false
 
     var body: some View {
         NavigationStack {
@@ -49,6 +51,19 @@ struct NowView: View {
                     }
                     .accessibilityLabel("Settings")
                 }
+                // The purchase flow is one tap from the landing screen. It used
+                // to sit behind Settings only, and App Review could not find it.
+                if !premium.isPremium {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showingPaywall = true
+                        } label: {
+                            Label("Premium", systemImage: "star.circle.fill")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .accessibilityLabel("CommunitySafe Premium")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Task { await state.adoptCurrentLocation(force: true) }
@@ -61,6 +76,7 @@ struct NowView: View {
             }
             .sheet(isPresented: $showingScopePicker) { ScopePicker() }
             .sheet(isPresented: $showingSettings) { SettingsView() }
+            .sheet(isPresented: $showingPaywall) { PaywallView().environmentObject(premium) }
         }
     }
 

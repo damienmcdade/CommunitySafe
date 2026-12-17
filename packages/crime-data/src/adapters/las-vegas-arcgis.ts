@@ -171,27 +171,91 @@ const PROVENANCE: DataProvenance = {
     "investigators.",
 };
 
-async function fetchPage(offset: number): Promise<LvRow[]> {
+const LV_HEADERS = { Accept: "application/json", "User-Agent": "CommunitySafe/0.1 (https://github.com/damienmcdade/TravelSafe)" };
+const WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
+
+// Event_Date is a STRING column ("2026-10-11 06:59:50", Pacific wall clock),
+// so compare it as a string literal — ISO order sorts lexically. A TIMESTAMP
+// literal makes ArcGIS cast every row and runs ~10x slower.
+function lvWhere(plan: LvPlan): string {
+  return `ObjectId > ${plan.minObjectId} AND Event_Date >= '${plan.ts}' AND LAT IS NOT NULL AND LAT <> ''`;
+}
+
+// 2026-12 — plan the pull BEFORE paging. What broke:
+//  1. LVMPD's layer is now the SAME ~1.08M-row snapshot (2024-01 → 2026-10-11)
+//     appended SIX times (6.47M rows; one event sits at six ObjectIds ~1.08M
+//     apart). Paging "Event_Date DESC" walked six interleaved copies of the
+//     newest hours, so 90 pages held ~7 unique days (windowDays=7, LOW).
+//  2. The feed froze on 2026-10-11. With a window anchored on "now", the
+//     where-clause shrank daily, most pages fell past the end, and ArcGIS takes
+//     ~55 s to reject each out-of-range offset. A cold load took 6–8 minutes,
+//     stalling Railway's warm cycle and starving other cities into 503s.
+// Now: find the newest row (ObjectId DESC — indexed), measure the snapshot
+// block from that event's duplicate copies, restrict to the LATEST copy, end
+// the 90-day window at the newest record (a frozen feed still grades, and the
+// score's asOf staleness note says how old it is), count, and fetch exactly
+// the pages that exist, ordered by ObjectId. Cached for an hour.
+interface LvPlan { ts: string; minObjectId: number; pages: number; at: number }
+let lvPlan: LvPlan | null = null;
+async function lvQuery(params: Record<string, string>, label: string): Promise<{ features?: Array<{ attributes: Record<string, unknown> }>; count?: number }> {
+  const url = new URL(BASE);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  url.searchParams.set("f", "json");
+  const res = await fetchWithRetry(url, { headers: LV_HEADERS, signal: AbortSignal.timeout(45_000) });
+  if (!res.ok) throw new Error(`Las Vegas ArcGIS ${res.status} ${label}`);
+  const body = await readJson(res) as { features?: Array<{ attributes: Record<string, unknown> }>; count?: number; error?: unknown };
+  if (body.error) throw new Error(`Las Vegas ArcGIS body error ${label}`);
+  return body;
+}
+async function planLv(): Promise<LvPlan> {
+  if (lvPlan && Date.now() - lvPlan.at < 60 * 60 * 1000) return lvPlan;
+  const newest = await lvQuery({
+    where: "1=1", outFields: "ObjectId,Event_Date,Event_Number", returnGeometry: "false",
+    orderByFields: "ObjectId DESC", resultRecordCount: "1",
+  }, "newest");
+  const top = newest.features?.[0]?.attributes ?? {};
+  const maxId = Number(top.ObjectId);
+  const newestDate = String(top.Event_Date ?? "");
+  const eventNo = String(top.Event_Number ?? "").replace(/'/g, "''");
+  if (!Number.isFinite(maxId) || !/^\d{4}-\d{2}-\d{2}/.test(newestDate)) throw new Error("Las Vegas ArcGIS newest row unreadable");
+  // Block size = gap between the two newest copies of the newest event. One
+  // copy (feed de-duplicated upstream) → the whole layer is one block.
+  let minObjectId = 0;
+  if (eventNo) {
+    const copies = await lvQuery({
+      where: `Event_Number = '${eventNo}'`, outFields: "ObjectId", returnGeometry: "false",
+      orderByFields: "ObjectId DESC", resultRecordCount: "2",
+    }, "copies");
+    const ids = (copies.features ?? []).map((f) => Number(f.attributes.ObjectId)).filter(Number.isFinite);
+    if (ids.length === 2) minObjectId = ids[1];
+  }
+  const endMs = Math.min(Date.now(), +new Date(cityLocalToUtcIso(newestDate, "America/Los_Angeles")) || Date.now());
+  // Window start as a Pacific wall-clock string; a few hours of UTC/Pacific
+  // skew at the 90-day edge is immaterial.
+  const ts = new Date(endMs - WINDOW_MS).toISOString().slice(0, 19).replace("T", " ");
+  const partial: LvPlan = { ts, minObjectId, pages: 0, at: Date.now() };
+  const counted = await lvQuery({ where: lvWhere(partial), returnCountOnly: "true" }, "count");
+  if (typeof counted.count !== "number") throw new Error("Las Vegas ArcGIS count unreadable");
+  lvPlan = { ...partial, pages: Math.min(PAGES, Math.ceil(counted.count / PAGE_SIZE)) };
+  return lvPlan;
+}
+
+async function fetchPage(offset: number, plan: LvPlan): Promise<LvRow[]> {
   const url = new URL(BASE);
   // v72 followup — date-bounded query to guarantee a 90-day window
   // regardless of LVMPD's daily volume. Pre-v72 we paged by row
   // count and LV's high-volume CFS feed (~3800 filtered rows/day)
   // packed 80k records into ~21 days, tripping the grade-sanity
   // SHORT_WINDOW flag. ArcGIS TIMESTAMP literals are explicit.
-  const cutoff = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
-  const ts = cutoff.toISOString().slice(0, 19).replace("T", " ");
-  url.searchParams.set("where", `LAT IS NOT NULL AND LAT <> '' AND Event_Date >= TIMESTAMP '${ts}'`);
+  url.searchParams.set("where", lvWhere(plan));
   url.searchParams.set("outFields", "Event_Number,Event_Date,Type,Type_Description,General_Location,Beat,Disposition,LAT,LONG,WARD");
   url.searchParams.set("returnGeometry", "false");
-  url.searchParams.set("orderByFields", "Event_Date DESC");
+  url.searchParams.set("orderByFields", "ObjectId DESC");
   url.searchParams.set("resultOffset", String(offset));
   url.searchParams.set("resultRecordCount", String(PAGE_SIZE));
   url.searchParams.set("cacheHint", "true"); // v87 — Esri edge cache
   url.searchParams.set("f", "json");
-  const res = await fetchWithRetry(url, {
-    headers: { Accept: "application/json", "User-Agent": "CommunitySafe/0.1 (https://github.com/damienmcdade/TravelSafe)" },
-    signal: AbortSignal.timeout(45_000),
-  });
+  const res = await fetchWithRetry(url, { headers: LV_HEADERS, signal: AbortSignal.timeout(45_000) });
   if (!res.ok) throw new Error(`Las Vegas ArcGIS ${res.status} offset=${offset}`);
   const body = await readJson(res) as { features?: Array<{ attributes: LvRow }>; error?: unknown };
   // fix(audit data-sev1): ArcGIS returns HTTP 200 with an embedded
@@ -237,15 +301,16 @@ function mapLvRows(rows: LvRow[]): Incident[] {
 // v72 — concurrency 4 to avoid rate-limiting the ArcGIS endpoint (same pattern
 // Charlotte/Cleveland adopted after their all-parallel fetches dropped rows).
 // A per-page failure degrades to [] rather than failing the whole pull.
-async function fetchLvRange(startPage: number, endPage: number): Promise<Incident[]> {
-  const count = endPage - startPage;
+async function fetchLvRange(startPage: number, endPage: number, plan: LvPlan): Promise<Incident[]> {
+  const count = Math.max(0, endPage - startPage);
+  if (count === 0) return [];
   const pages: LvRow[][] = new Array(count);
   let cursor = 0;
   const workers = Array.from({ length: Math.min(4, count) }, async () => {
     while (true) {
       const i = cursor++;
       if (i >= count) return;
-      pages[i] = await fetchPage((startPage + i) * PAGE_SIZE).catch(() => [] as LvRow[]);
+      pages[i] = await fetchPage((startPage + i) * PAGE_SIZE, plan).catch(() => [] as LvRow[]);
     }
   });
   await Promise.all(workers);
@@ -253,11 +318,16 @@ async function fetchLvRange(startPage: number, endPage: number): Promise<Inciden
 }
 
 // v107 — background deep-load (see atlanta-arcgis.ts for the pattern).
-async function deepenLasVegas(recentRows: Incident[]): Promise<void> {
+async function deepenLasVegas(recentRows: Incident[], plan: LvPlan): Promise<void> {
   if (bgDeepenInFlight) return;
+  if (plan.pages <= RECENT_PAGES) {
+    // The recent pull already covered every page — nothing to deepen.
+    cache = { fetchedAt: Date.now(), rows: recentRows, full: true };
+    return;
+  }
   bgDeepenInFlight = true;
   try {
-    const rest = await fetchLvRange(RECENT_PAGES, PAGES);
+    const rest = await fetchLvRange(RECENT_PAGES, plan.pages, plan);
     if (rest.length === 0) return;
     const byId = new Map<string, Incident>();
     for (const r of recentRows) byId.set(r.id, r);
@@ -278,11 +348,12 @@ export async function getRowsLasVegas(): Promise<Incident[]> {
   if (inFlightLvFetch) return inFlightLvFetch;
   inFlightLvFetch = (async () => {
     try {
-      const recent = await fetchLvRange(0, RECENT_PAGES);
+      const plan = await planLv();
+      const recent = await fetchLvRange(0, Math.min(RECENT_PAGES, plan.pages), plan);
       if (recent.length > 0) {
         cache = { fetchedAt: now, rows: recent, full: false };
         lastGoodAreas = buildLasVegasAreas(recent);
-        void deepenLasVegas(recent);
+        void deepenLasVegas(recent, plan);
         return recent;
       }
       return cache?.rows ?? [];

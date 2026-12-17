@@ -49,7 +49,9 @@ struct PlacesView: View {
                     }
                 }
 
-                if !premium.isPremium && atLimit {
+                // Always visible on the free tier (not only at the limit), so the
+                // purchase flow is reachable before the user has saved anything.
+                if !premium.isPremium {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
                             Label("More saved places with Premium", systemImage: "star.circle.fill")

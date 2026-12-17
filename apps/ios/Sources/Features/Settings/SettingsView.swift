@@ -111,7 +111,7 @@ struct SettingsView: View {
         } header: {
             Text("Subscription")
         } footer: {
-            Text("Grades, the map, trends and safety check-ins are free. Premium adds unlimited saved places with arrival alerts, and every city.")
+            Text("Grades for every covered city, the map, trends and safety check-ins are free. Premium adds up to \(PlacesStore.maxPlaces) saved places with arrival and departure alerts.")
         }
     }
 

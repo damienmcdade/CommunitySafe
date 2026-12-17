@@ -5,89 +5,122 @@ import { registerRowCache } from "../cache-registry.js";
 import { riskLevelFromAreaCounts } from "../risk-bands.js";
 import type { KnownArea } from "../neighborhoods.js";
 import { fetchSocrata } from "../lib/http.js";
+import { cincinnatiPolygons } from "../data/cincinnati-neighborhoods.js";
 
-// Cincinnati — Reported Crime (STARS Category Offenses) on or after
-// 6/3/2024. Socrata dataset 7aqy-xrv9 on data.cincinnati-oh.gov.
+// Cincinnati — "Cincinnati Police Department Reported Crime Dataset", Socrata
+// t9kw-3jfx on data.cincinnati-oh.gov (2020 → today, refreshed daily).
 //
-// The legacy "PDI Crime Incidents" dataset (k59e-2pvf) stopped
-// accepting new incidents around 2020 — by the time of this adapter
-// rewrite the newest date_from was 2020-06-19, which fell outside
-// the safety-score 365d wall-clock window and broke every Cincinnati
-// score in production. CPD migrated active reporting to the STARS
-// schema (separate before/after 2024-06-03 datasets); 7aqy-xrv9
-// holds everything since then and updates daily.
+// 2026-12 — the previous dataset (7aqy-xrv9, STARS offenses after 6/3/2024) was
+// made PRIVATE: every request, even `$limit=1`, now answers 403 "You must be
+// logged in to access this resource". That blanked Cincinnati (map, grade,
+// picker) and the daily freshness monitor flagged it as no-data. t9kw-3jfx is
+// the city's consolidated replacement with the same STARS categories under new
+// column names (starscategory / starscategorytype / reportdate / eventdate /
+// lat_x / lon_x / snaneighborhood).
 //
-// The new dataset uses `type` to label Part 1 vs Part 2 and
-// `stars_category` for the offense — different mapping than the old
-// ucr_group field. Field names also dropped underscores in the
-// date columns (`datefrom` instead of `date_from`).
+// Neighborhood assignment: t9kw-3jfx spells SNAs differently from the boundary
+// file the map draws ("Mt. Airy" vs "Mount Airy", "Downtown" vs
+// "CBD/Riverfront") and merges some ("English Woods_North Fairmount",
+// "Riverside_Sedamsville"). Name-matching would silently drop those areas off
+// the map, so each incident is placed by POINT-IN-POLYGON against the same 51
+// boundaries (data/cincinnati-neighborhoods.ts, generated from the web
+// geojson). That keeps every slug identical to the previous adapter
+// (cin-mount-airy, cin-cbd-riverfront, …). Rows without coordinates fall back
+// to a normalized name.
 //
-// Still NEVER request demographic columns. The 7aqy-xrv9 schema
-// doesn't even publish them, but the $select is kept explicit so a
-// future schema addition doesn't accidentally pull them.
+// Still NEVER request demographic columns; the $select stays explicit.
 
-const BASE = "https://data.cincinnati-oh.gov/resource/7aqy-xrv9.json";
+const BASE = "https://data.cincinnati-oh.gov/resource/t9kw-3jfx.json";
 const ROW_LIMIT = 50_000;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 let cache: { fetchedAt: number; rows: Incident[] } | null = null;
 registerRowCache(() => { cache = null; }, "cincinnati-socrata");
 
 interface CinRow {
-  incident_no?: string;
-  /// e.g. "Theft from Auto", "Aggravated Assault" — the canonical
-  /// STARS offense label.
-  stars_category?: string;
-  /// "Part 1 Violent", "Part 1 Property", "Part 2 Minor" — the FBI
-  /// UCR Part-1/Part-2 classification. Maps cleanly to our NIBRS
-  /// three-bucket taxonomy.
-  type?: string;
-  /// Date the incident occurred (camelCase, no underscore in the new
-  /// schema). Preferred over datereported.
-  datefrom?: string;
-  /// Date the report was filed. Kept as a fallback when datefrom is
-  /// missing — same rationale as the legacy adapter.
-  datereported?: string;
-  cpd_neighborhood?: string;
-  latitude_x?: string;
-  longitude_x?: string;
+  reportnumber?: string;
+  /// e.g. "Theft from Auto", "Aggravated Assault", "Part 2".
+  starscategory?: string;
+  /// "Violent Crime" | "Property Crime" | "Part 2" — UCR Part-1/Part-2 split.
+  starscategorytype?: string;
+  /// Date the incident occurred. Preferred over reportdate.
+  eventdate?: string;
+  reportdate?: string;
+  snaneighborhood?: string;
+  lat_x?: string;
+  lon_x?: string;
 }
 
-// Map the STARS `type` field to our 3-bucket NIBRS taxonomy. The
-// labels are stable across the dataset and the bucketing matches
-// the FBI's own UCR Part 1 (Violent vs Property) + Part 2 (Society).
+// Map STARS type to our 3-bucket NIBRS taxonomy (FBI UCR Part 1 Violent /
+// Property, everything else Society).
 function mapToNibrs(row: CinRow): CrimeCategory {
-  const t = (row.type ?? "").trim().toLowerCase();
-  if (t.includes("part 1 violent")) return CrimeCategory.PERSONS;
-  if (t.includes("part 1 property")) return CrimeCategory.PROPERTY;
+  const t = (row.starscategorytype ?? "").trim().toLowerCase();
+  if (t.includes("violent")) return CrimeCategory.PERSONS;
+  if (t.includes("property")) return CrimeCategory.PROPERTY;
   return CrimeCategory.SOCIETY;
 }
 
 function titleCase(s: string): string {
-  // Cincinnati's neighborhood values come ALL CAPS ("EAST WALNUT HILLS"); the
-  // polygon file uses Title Case ("East Walnut Hills"). Normalize on intake.
   return s.toLowerCase().split(/\s+/).map((w) => w ? w[0].toUpperCase() + w.slice(1) : w).join(" ");
 }
 
+interface PolyIndex { name: string; bbox: [number, number, number, number]; rings: number[][][] }
+const POLY_INDEX: PolyIndex[] = cincinnatiPolygons.map((p) => {
+  const rings: number[][][] = p.geometry.type === "Polygon"
+    ? (p.geometry.coordinates as number[][][])
+    : (p.geometry.coordinates as number[][][][]).flat();
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const ring of rings) for (const [x, y] of ring) {
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+  }
+  return { name: p.name, bbox: [minX, minY, maxX, maxY], rings };
+});
+function pointInRing(x: number, y: number, ring: number[][]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+    const intersect = ((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi || 1e-12) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+function geocodeCincinnati(lng: number, lat: number): string | null {
+  for (const p of POLY_INDEX) {
+    const [minX, minY, maxX, maxY] = p.bbox;
+    if (lng < minX || lng > maxX || lat < minY || lat > maxY) continue;
+    let parity = 0;
+    for (const ring of p.rings) if (pointInRing(lng, lat, ring)) parity++;
+    if (parity % 2 === 1) return p.name;
+  }
+  return null;
+}
+
+// Name fallback for rows with no usable coordinates. Composite SNAs
+// ("A_B") and the out-of-city bucket can't be placed honestly → Unknown
+// (still counted citywide, excluded from discovery).
+const NAME_ALIASES: Record<string, string> = { "downtown": "Cbd/riverfront", "roll hill": "Villages At Roll Hill" };
+function nameFallback(raw: string | undefined): string {
+  const n = (raw ?? "").trim();
+  if (!n || n.includes("_") || /unknown|outside/i.test(n)) return "Unknown";
+  const alias = NAME_ALIASES[n.toLowerCase()];
+  if (alias) return alias;
+  return titleCase(n.replace(/^Mt\.\s*/i, "Mount "));
+}
+
 const PROVENANCE: DataProvenance = {
-  source: "Cincinnati Police Department Reported Crime (STARS) — on or after 6/3/2024 (City of Cincinnati Open Data)",
-  datasetUrl: "https://data.cincinnati-oh.gov/Safety/Reported-Crime-STARS-Category-Offenses-on-or-after/7aqy-xrv9",
+  source: "Cincinnati Police Department Reported Crime Dataset (City of Cincinnati Open Data)",
+  datasetUrl: "https://data.cincinnati-oh.gov/d/t9kw-3jfx",
   recency: "Refreshed daily by CPD; reporting lag varies (some incidents filed weeks/months after occurrence)",
   granularity: "neighborhood",
   disclaimer:
-    "Incidents are reported by the Cincinnati Police Department and aggregated to " +
-    "CPD's named neighborhoods. CommunitySafe does NOT request or display any " +
-    "victim / suspect demographic columns — only neighborhood, offense, date, and " +
-    "coordinates.",
+    "Incidents are reported by the Cincinnati Police Department and placed into " +
+    "the city's statistical neighborhoods by location. CommunitySafe does NOT " +
+    "request or display any victim / suspect demographic columns — only " +
+    "neighborhood, offense, date, and coordinates.",
 };
 
-/// Parse a date string, returning null when invalid. See kansas-city
-/// adapter for the rationale — epoch-fallback rows pollute the citywide
-/// aggregator and collapse windowDays.
-// v99 — route the naive-local upstream timestamp through
-// cityLocalToUtcIso so the hour-of-day histogram buckets by the
-// city's real local clock instead of the UTC runtime. Preserve the
-// original drop-the-row contract for unparseable input (the helper
-// returns the epoch-0 ISO, which we map back to null).
+// v99 — naive-local upstream timestamp → UTC via the city's clock so the
+// hour-of-day histogram is right. Unparseable input drops the row.
 function safeIso(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const iso = cityLocalToUtcIso(raw, "America/New_York");
@@ -95,61 +128,40 @@ function safeIso(raw: string | null | undefined): string | null {
 }
 
 // Explicit $select — never request demographic columns.
-const CIN_SELECT = "incident_no,stars_category,type,datefrom,datereported,cpd_neighborhood,latitude_x,longitude_x";
-const CIN_WHERE = "datefrom IS NOT NULL AND cpd_neighborhood IS NOT NULL";
+const CIN_SELECT = "reportnumber,starscategory,starscategorytype,eventdate,reportdate,snaneighborhood,lat_x,lon_x";
+const CIN_WHERE = "reportdate IS NOT NULL";
 
 async function fetchCin(): Promise<Incident[]> {
-  // v96 — migrated to fetchSocrata helper. The earlier hand-built URL
-  // template-string is replaced with structured query params; the
-  // helper handles URL encoding of $where consistently.
-  // Order by datefrom (incident occurrence) DESC so the newest pull covers
-  // recent activity rather than backlog that skews datereported.
-  let rows: CinRow[];
-  try {
-    rows = await fetchSocrata<CinRow>("Cincinnati Socrata", {
-      url: BASE,
-      select: CIN_SELECT,
-      where: CIN_WHERE,
-      order: "datefrom DESC",
-      limit: ROW_LIMIT,
-    });
-  } catch (err) {
-    // v107 — Socrata slow-sorts `datefrom DESC` across the full multi-year
-    // STARS table and intermittently exceeds fetchSocrata's 45s abort (which,
-    // by design, is NOT retried), blanking Cincinnati on cold cache. Fall back
-    // to a date-bounded, UNORDERED pull: the windowDays filter caps the set to
-    // the last year (well under the 50k ceiling at CPD volume), so Socrata
-    // needs no server-side sort — the per-area / citywide code already sorts by
-    // occurredAt downstream, so recency is preserved without the slow ORDER BY.
-    console.warn("[cincinnati] ordered pull failed, retrying windowed/unordered:", (err as Error).message);
-    rows = await fetchSocrata<CinRow>("Cincinnati Socrata", {
-      url: BASE,
-      select: CIN_SELECT,
-      where: CIN_WHERE,
-      windowDays: 365,
-      dateField: "datefrom",
-      limit: ROW_LIMIT,
-    });
-  }
+  // Date-bounded and UNORDERED: the 365-day window is ~24k rows (well under
+  // the 50k ceiling), so Socrata needs no slow server-side ORDER BY across the
+  // multi-year table; downstream code sorts by occurredAt.
+  const rows = await fetchSocrata<CinRow>("Cincinnati Socrata", {
+    url: BASE,
+    select: CIN_SELECT,
+    where: CIN_WHERE,
+    windowDays: 400,
+    dateField: "reportdate",
+    limit: ROW_LIMIT,
+  });
   const out: Incident[] = [];
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
-    // Prefer datefrom (incident occurrence) over datereported (filing
-    // date). See CinRow comment for the rationale.
-    const occurredAt = safeIso(r.datefrom ?? r.datereported);
+    const occurredAt = safeIso(r.eventdate ?? r.reportdate);
     if (!occurredAt) continue;
-    const lat = Number(r.latitude_x);
-    const lng = Number(r.longitude_x);
+    const lat = Number(r.lat_x);
+    const lng = Number(r.lon_x);
+    const hasPoint = Number.isFinite(lat) && Number.isFinite(lng) && lat !== 0 && lng !== 0;
+    const area = (hasPoint ? geocodeCincinnati(lng, lat) : null) ?? nameFallback(r.snaneighborhood);
     out.push({
-      id: `cin-${r.incident_no ?? i}`,
-      area: r.cpd_neighborhood ? titleCase(r.cpd_neighborhood.trim()) : "Unknown",
+      id: `cin-${r.reportnumber ?? i}`,
+      area,
       occurredAt,
       nibrsCategory: mapToNibrs(r),
-      ibrOffenseDescription: r.stars_category?.trim() || r.type?.trim() || "Unknown",
+      ibrOffenseDescription: r.starscategory?.trim() || r.starscategorytype?.trim() || "Unknown",
       beat: null,
       blockLabel: undefined,
-      lat: !isNaN(lat) && lat !== 0 ? lat : undefined,
-      lng: !isNaN(lng) && lng !== 0 ? lng : undefined,
+      lat: hasPoint ? lat : undefined,
+      lng: hasPoint ? lng : undefined,
     });
   }
   return out;

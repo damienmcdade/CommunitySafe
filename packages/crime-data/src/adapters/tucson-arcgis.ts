@@ -9,30 +9,38 @@ import { cityLocalToUtcIso } from "../lib/city-time.js";
 import { tucsonPolygons } from "../data/tucson-neighborhoods.js";
 import { fetchPagesTolerant } from "../lib/paged.js";
 
-// Tucson, AZ — Tucson Police Department "TPD Incidents (Public)" layer on the
-// City of Tucson ArcGIS Server (PublicMaps/OpenData_PublicSafety MapServer/24,
-// TPD_INCIDENTS_PUBLIC). Incident-level rows with a statute description
-// (`STATUTDESC`), an occurrence date (`DATE_OCCU`, epoch-ms at local midnight)
-// and a real hour-of-day (`HOUR_OCCU`, "HHMM" string). We geocode each
-// incident to one of 154 official Tucson neighborhood-association boundaries
-// (NHA_CITY layer) via point-in-polygon.
+// Tucson, AZ — Tucson Police Department "TPD Reported Crimes — Last 45 Days"
+// on the City of Tucson's ArcGIS Online org (services3/9coHY2fvuFjG9HQX).
 //
-// CRITICAL GOTCHA: the `X`/`Y` attribute columns are GARBAGE (null on every
-// row sampled). Real coordinates only come from the row geometry — we request
-// outSR=4326 and read geometry.x/y. Many rows also carry NULL geometry
-// (suppressed/sensitive locations) — those are filtered out (they still count
-// citywide via the "Unknown" bucket, just not browsable per-neighborhood).
+// 2026-12 — the previous source (gis.tucsonaz.gov PublicMaps/
+// OpenData_PublicSafety MapServer/24) was RETIRED: the whole service now
+// answers 404 "Service not found", so every page failed and Tucson served
+// nothing (0 areas on the map, flagged by the freshness monitor). TPD now
+// publishes yearly TPDOpenData_ReportedCrimes_<YYYY> layers plus this rolling
+// 45-day layer with the same schema. The 45-day layer is current to within a
+// day or two and is ~16 pages, versus 150+ for a full year at maxRecordCount
+// 1000; the score already handles short windows (DC grades on 30 days).
 //
-// Tucson observes NO daylight saving (America/Phoenix is a fixed UTC-7), so the
-// date/hour combine is offset-stable year-round.
-// Source: https://gis.tucsonaz.gov/arcgis/rest/services/PublicMaps/OpenData_PublicSafety/MapServer/24
-
+// CRITICAL: the new schema is ONE ROW PER PERSON PER ROLE (Victim, Offender,
+// Arrestee, Witness, Reporting Party…), so a single shoplifting incident can
+// appear 3–5 times. Rows are de-duplicated to one per (IncidentNumber,
+// Offense) or every grade would be inflated several-fold. The layer also
+// carries demographic columns (Race, Sex, AgeGroup…) — they are NEVER
+// requested; outFields is explicit.
+//
+// Neighborhoods: each incident is still placed by point-in-polygon into the
+// 154 official neighborhood-association boundaries (the same polygons the map
+// draws), using the PublicLatitude/PublicLongitude columns (block-level,
+// already generalized by TPD).
+// Source: https://services3.arcgis.com/9coHY2fvuFjG9HQX/arcgis/rest/services/TPD_ReportedCrimesLast45Days/FeatureServer/0
 const BASE =
-  "https://gis.tucsonaz.gov/arcgis/rest/services/PublicMaps/OpenData_PublicSafety/MapServer/24/query";
+  "https://services3.arcgis.com/9coHY2fvuFjG9HQX/arcgis/rest/services/TPD_ReportedCrimesLast45Days/FeatureServer/0/query";
 const TUCSON_TZ = "America/Phoenix"; // fixed UTC-7, no DST
-const PAGE_SIZE = 2000; // = server maxRecordCount
-const WINDOW_DAYS = 400; // a touch over a year so the 365d score window is fully covered
-const PAGES = 6; // ~5.7k rows/400d observed → 6 pages (12k) has comfortable headroom
+const PAGE_SIZE = 1000; // = server maxRecordCount
+const PAGES = 24; // ~16k person-role rows observed in 45 days → 24 pages (24k) has headroom
+// UCR summary codes that are not crimes in this city: "27" = arrest made for
+// another jurisdiction's warrant.
+const EXCLUDED_UCR = ["27"];
 const CACHE_TTL_MS = 5 * 60 * 1000;
 let cache: { fetchedAt: number; rows: Incident[] } | null = null;
 registerRowCache(() => {
@@ -42,15 +50,15 @@ registerRowCache(() => {
 interface TucsonFeature {
   attributes: {
     OBJECTID?: number;
-    INCI_ID?: string;
-    DATE_OCCU?: number; // epoch ms, occurrence calendar date at local midnight
-    HOUR_OCCU?: string; // "HHMM" 24h, e.g. "0620"
-    STATUTDESC?: string; // statute/offense description, e.g. "Burglary - Force"
-    OFFENSE?: string;
-    DIVISION?: string;
-    WARD?: string;
+    IncidentNumber?: string;
+    Offense?: string; // 4-digit TPD offense code; with IncidentNumber, the dedupe key
+    OccurredDateTime?: number; // epoch ms, local wall clock stored as UTC-7
+    StatuteDescription?: string; // e.g. "Larceny - Shoplifting"
+    UCRSummary?: string;
+    Division?: string;
+    PublicLatitude?: number;
+    PublicLongitude?: number;
   };
-  geometry?: { x: number; y: number }; // x=lng, y=lat (WGS84 when outSR=4326)
 }
 
 // STATUTDESC → CommunitySafe bucket (Crimes Against Persons / Property /
@@ -165,8 +173,8 @@ function geocodeTucson(lng: number, lat: number): string | null {
 
 const PROVENANCE: DataProvenance = {
   source: "Tucson Police Department (City of Tucson ArcGIS Open Data)",
-  datasetUrl: "https://gisdata.tucsonaz.gov/",
-  recency: "Refreshed regularly by the Tucson Police Department (rolling incident feed)",
+  datasetUrl: "https://services3.arcgis.com/9coHY2fvuFjG9HQX/arcgis/rest/services/TPD_ReportedCrimesLast45Days/FeatureServer/0",
+  recency: "Rolling last-45-days feed, refreshed by the Tucson Police Department",
   granularity: "neighborhood",
   disclaimer:
     "Incidents are reported by the Tucson Police Department and geocoded to one of " +
@@ -174,34 +182,21 @@ const PROVENANCE: DataProvenance = {
     "CommunitySafe does not track individuals.",
 };
 
-// DATE_OCCU is the occurrence calendar date at local midnight (epoch ms);
-// HOUR_OCCU is a real "HHMM" wall-clock string. Extract Y-M-D in Tucson local
-// time, attach the hour, then convert the wall-clock back to UTC.
-function occurredAtFor(dateMs: number | undefined, hourStr: string | undefined): string {
-  if (typeof dateMs !== "number") return cityLocalToUtcIso(null, TUCSON_TZ);
-  const ymd = new Intl.DateTimeFormat("en-CA", {
-    timeZone: TUCSON_TZ,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(dateMs));
-  const raw = (hourStr ?? "").padStart(4, "0");
-  let hh = Number(raw.slice(0, 2));
-  let mm = Number(raw.slice(2, 4));
-  if (!Number.isFinite(hh) || hh < 0 || hh > 23) hh = 0;
-  if (!Number.isFinite(mm) || mm < 0 || mm > 59) mm = 0;
-  const h2 = String(hh).padStart(2, "0");
-  const m2 = String(mm).padStart(2, "0");
-  return cityLocalToUtcIso(`${ymd}T${h2}:${m2}:00`, TUCSON_TZ);
+// OccurredDateTime is an epoch timestamp of the occurrence. Tucson is a fixed
+// UTC-7 with no DST, so it's already an absolute instant — pass it straight
+// through. Missing → the helper's drop-the-row epoch sentinel.
+function occurredAtFor(ms: number | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return cityLocalToUtcIso(null, TUCSON_TZ);
+  return new Date(ms).toISOString();
 }
 
-async function fetchPage(offset: number, sinceIso: string): Promise<TucsonFeature[]> {
+async function fetchPage(offset: number): Promise<TucsonFeature[]> {
   const url = new URL(BASE);
-  url.searchParams.set("where", `DATE_OCCU >= DATE '${sinceIso}'`);
-  url.searchParams.set("outFields", "OBJECTID,INCI_ID,DATE_OCCU,HOUR_OCCU,STATUTDESC,OFFENSE,DIVISION,WARD");
-  url.searchParams.set("returnGeometry", "true");
-  url.searchParams.set("outSR", "4326");
-  url.searchParams.set("orderByFields", "DATE_OCCU DESC");
+  url.searchParams.set("where", `UCRSummary NOT IN (${EXCLUDED_UCR.map((c) => `'${c}'`).join(",")}) OR UCRSummary IS NULL`);
+  // Explicit — never request the demographic columns this layer carries.
+  url.searchParams.set("outFields", "OBJECTID,IncidentNumber,Offense,OccurredDateTime,StatuteDescription,UCRSummary,Division,PublicLatitude,PublicLongitude");
+  url.searchParams.set("returnGeometry", "false");
+  url.searchParams.set("orderByFields", "OBJECTID");
   url.searchParams.set("resultOffset", String(offset));
   url.searchParams.set("resultRecordCount", String(PAGE_SIZE));
   url.searchParams.set("cacheHint", "true");
@@ -219,35 +214,36 @@ async function fetchPage(offset: number, sinceIso: string): Promise<TucsonFeatur
 }
 
 async function fetchTucson(): Promise<Incident[]> {
-  const sinceIso = new Date(Date.now() - WINDOW_DAYS * 86_400_000).toISOString().slice(0, 10);
   const results = await fetchPagesTolerant<TucsonFeature>(
-    "tucson", PAGES, 4, (page) => fetchPage(page * PAGE_SIZE, sinceIso),
+    "tucson", PAGES, 4, (page) => fetchPage(page * PAGE_SIZE),
   );
-  const feats = results.flat();
-  return feats
-    .filter((f) => typeof f.attributes.DATE_OCCU === "number")
-    .map((f, i) => {
-      const a = f.attributes;
-      // GOTCHA: trust ONLY the geometry — the X/Y attribute columns are null.
-      // Filter NULL geometry and null-island (0,0).
-      const gx = f.geometry?.x;
-      const gy = f.geometry?.y;
-      const valid = gx != null && gy != null && (gx !== 0 || gy !== 0);
-      const lng = valid ? gx : undefined;
-      const lat = valid ? gy : undefined;
-      const nbhd = lat != null && lng != null ? geocodeTucson(lng, lat) : null;
-      return {
-        id: `tuc-${a.INCI_ID ?? a.OBJECTID ?? i}`,
-        area: nbhd ?? "Unknown",
-        occurredAt: occurredAtFor(a.DATE_OCCU, a.HOUR_OCCU),
-        nibrsCategory: classify(a.STATUTDESC),
-        ibrOffenseDescription: titleCaseOffense(a.STATUTDESC ?? "Unknown"),
-        beat: a.DIVISION ?? null,
-        blockLabel: undefined,
-        lat,
-        lng,
-      } as Incident;
+  // One row per (incident, offense): the layer repeats each offense once per
+  // person/role attached to the report.
+  const seen = new Set<string>();
+  const out: Incident[] = [];
+  for (const f of results.flat()) {
+    const a = f.attributes;
+    if (typeof a.OccurredDateTime !== "number") continue;
+    const key = `${a.IncidentNumber ?? a.OBJECTID}|${a.Offense ?? a.StatuteDescription ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const lat = a.PublicLatitude;
+    const lng = a.PublicLongitude;
+    const valid = typeof lat === "number" && typeof lng === "number" && lat !== 0 && lng !== 0;
+    const nbhd = valid ? geocodeTucson(lng!, lat!) : null;
+    out.push({
+      id: `tuc-${a.IncidentNumber ?? a.OBJECTID}-${a.Offense ?? ""}`,
+      area: nbhd ?? "Unknown",
+      occurredAt: occurredAtFor(a.OccurredDateTime),
+      nibrsCategory: classify(a.StatuteDescription),
+      ibrOffenseDescription: titleCaseOffense(a.StatuteDescription ?? "Unknown"),
+      beat: a.Division ?? null,
+      blockLabel: undefined,
+      lat: valid ? lat : undefined,
+      lng: valid ? lng : undefined,
     });
+  }
+  return out;
 }
 
 // In-flight fetch dedup: the dispatcher fans a per-area Promise.all over every
