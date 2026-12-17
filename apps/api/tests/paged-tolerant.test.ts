@@ -47,6 +47,30 @@ describe("fetchPagesTolerant", () => {
     expect(peak).toBeLessThanOrEqual(3);
   });
 
+  // Regression net for the 2026-12-17 Virginia Beach bug: a failed page 0
+  // with surviving later pages resolved with only OLDER rows, so the score
+  // was served months stale as if it were current.
+  it("retries a failed newest page and keeps it when the retry lands", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let calls = 0;
+    const out = await fetchPagesTolerant("t", 3, 3, async (i) => {
+      if (i === 0 && calls++ === 0) throw new Error("fetch failed");
+      return [i];
+    });
+    expect(out).toEqual([[0], [1], [2]]);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("throws when the newest page stays down, rather than serving an older slice", async () => {
+    await expect(
+      fetchPagesTolerant("vb", 4, 2, async (i) => {
+        if (i === 0) throw new Error("fetch failed");
+        return [i];
+      }),
+    ).rejects.toThrow(/vb: newest page unreachable.*refusing to serve an older slice/);
+  });
+
   it("does not throw on a zero-page request", async () => {
     await expect(fetchPagesTolerant("t", 0, 4, async () => [])).resolves.toEqual([]);
   });

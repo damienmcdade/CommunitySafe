@@ -4,6 +4,7 @@ import { registerRowCache } from "../cache-registry.js";
 import { riskLevelFromAreaCounts } from "../risk-bands.js";
 import type { KnownArea } from "../neighborhoods.js";
 import { USER_AGENT, fetchWithRetry, readJson } from "../lib/http.js";
+import { fetchPagesTolerant } from "../lib/paged.js";
 import { titleCaseOffense } from "../lib/titlecase-offense.js";
 import { GENERATED_AREA_CENTROIDS } from "../area-centroids-generated.js";
 import { VB_AREA_CENTROIDS } from "../data/virginia-beach-area-centroids.js";
@@ -129,19 +130,15 @@ async function fetchVirginiaBeach(): Promise<Incident[]> {
   const sinceDate = new Date(Date.now() - WINDOW_DAYS * 24 * 60 * 60 * 1000)
     .toISOString()
     .slice(0, 10);
-  const results: VbRow[][] = new Array(PAGES);
-  let cursor = 0;
-  const workers = Array.from({ length: 4 }, async () => {
-    while (true) {
-      const i = cursor++;
-      if (i >= PAGES) return;
-      results[i] = await fetchPage(i * PAGE_SIZE, sinceDate).catch((err) => {
-        console.warn(`[vb] page offset=${i * PAGE_SIZE} failed: ${(err as Error).message}`);
-        return [] as VbRow[];
-      });
-    }
-  });
-  await Promise.all(workers);
+  // 2026-12 — was a hand-rolled loop that caught every page to []. From
+  // Railway, VB's ArcGIS host drops connections intermittently ("fetch
+  // failed"); when page 0 (the newest slice) dropped, the pull resolved with
+  // only older pages and production served asOf 2026-09-14 for a feed current
+  // to 2026-12-15. fetchPagesTolerant retries page 0 and throws if it stays
+  // down (→ last-good rows), and concurrency drops 4 → 2 to ease the drops.
+  const results = await fetchPagesTolerant<VbRow>(
+    "vb", PAGES, 2, (i) => fetchPage(i * PAGE_SIZE, sinceDate),
+  );
   const rows = results.flat();
   const out: Incident[] = [];
   for (let i = 0; i < rows.length; i++) {
