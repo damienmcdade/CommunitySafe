@@ -19,6 +19,11 @@ struct NowView: View {
                     if let score = state.score {
                         GradeCard(score: score, lastUpdated: state.lastUpdated, isCached: state.isShowingCachedData)
                         CategoryBreakdownCard(rows: score.rows)
+                        // A labelled entry point in the content itself: on iPad
+                        // the toolbar collapses "Premium" to a bare star icon.
+                        if !premium.isPremium {
+                            PremiumPromoCard { showingPaywall = true }
+                        }
                         if let disclaimer = score.disclaimer {
                             MethodologyCard(disclaimer: disclaimer, source: score.source)
                         }
@@ -383,6 +388,37 @@ struct MethodologyCard: View {
             }
         }
         .cardStyle()
+    }
+}
+
+/// The free tier's always-visible route to the purchase flow.
+struct PremiumPromoCard: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: "star.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.yellow)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("CommunitySafe Premium")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Up to \(PlacesStore.maxPlaces) saved places with arrival and departure alerts")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("See plans")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.tint)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .cardStyle()
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens CommunitySafe Premium plans")
     }
 }
 
